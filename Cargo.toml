@@ -1,0 +1,22 @@
+[package]
+name = "egr-cli"
+version = "0.1.0"
+edition = "2021"
+description = "EGR release workflow CLI"
+license = "MIT"
+
+[[bin]]
+name = "egr"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+sha2 = "0.10"
+tar = "0.4"
+flate2 = "1"
+walkdir = "2"
+tempfile = "3"
+url = "2"

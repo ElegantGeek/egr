@@ -1,0 +1,6 @@
+/target/
+.idea/
+.DS_Store
+*.log
+RELEASE.md
+.egr-cloud.json
