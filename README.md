@@ -1,48 +1,48 @@
 # egr
+> EGR 发布流程 CLI：把发布文档渲染、私有云同步、发布集打包、GitHub 发布和误传检测做成确定性命令
 
-EGR 发布流程 CLI：把发布文档渲染、WebDAV 同步、源码包与校验单、GitHub 发布和误传检测做成确定性命令，供 `egr` skill 调度使用。
+## 功能
+- lint / render：按 facts JSON 静态校验并渲染项目 README 与本地发布手册
+- preflight / check：只读预检与本地、Git、源码包、GitHub 远端误传检测
+- cloud：WebDAV 专属 root 归属校验、文档同步、版本目录上传与回读
+- bundle：生成单一顶层目录源码包、N+3 发布集与 SHA256SUMS 校验单
+- github：仓库创建/对接、推送、Release 发布与远端审计
 
-## 构建安装
+## 技术栈 / 目录
+- 技术栈：Rust、clap、reqwest (rustls)、serde_json、tar / flate2、sha2
+- 关键目录：src/、Cargo.toml、Cargo.lock、README.md、.gitignore
 
+## 构建与运行
 ```bash
+# 安装依赖
+cargo install --path .
+
+# 构建
 cargo build --release
-install -m 755 target/release/egr ~/.local/bin/egr
+
+# 运行
+egr --help
+
+# 测试 / 校验
+cargo test
 ```
 
-## 约定
-
-- 所有命令支持全局 `--json`，stdout 输出 JSON，进度与错误信息不混入 stdout。
-- 退出码：`0` 成功 / `1` 执行错误 / `2` 待用户确认（`preflight`）/ `3` 规则阻断或检测命中。
-- 所有目录参数默认当前目录 `.`。
-- 凭据只从 `RELEASE.md` 内嵌 JSON 读取，任何命令输出均不打印 `url/user/password` 原值。
-
-## 子命令
+## 使用
+所有子命令支持全局 `--json`；退出码 `0` 成功 / `1` 执行错误 / `2` 待确认 / `3` 规则阻断或检测命中。
 
 ```text
-egr lint       --dir .                          # 静态校验 README.md / RELEASE.md
-egr preflight  --dir . [--repo owner/repo]      # 只读预检：项目/云/GitHub 待确认项
-egr schema                                      # facts JSON 字段说明
-egr render     --dir . --facts <facts.json> [--write]   # 默认 dry-run，--write 落盘
-egr bundle     --dir . --version <v> --prefix <p> --project-name <名> \
-               --out versions/<v> --changelog <md> --artifact <文件>...
-egr check      --dir . [--repo owner/repo] [--branch main] [--source-tar <tar.gz>...]
-egr cloud verify-root       --dir .
-egr cloud sync-docs         --dir .
-egr cloud upload-version    --dir . --version <v> --from versions/<v>
-egr cloud cleanup-legacy    --dir . [--apply]
-egr cloud status            --dir .
-egr github inspect          --dir . [--repo owner/repo]
-egr github setup            --dir . --repo owner/repo [--apply]
-egr github push             --dir . --repo owner/repo [--branch main] [--apply]
-egr github audit            --dir . [--repo owner/repo] [--branch main]
-egr github release          --dir . --repo owner/repo --version <v> \
-                            --notes-file <md> --asset <文件>... [--apply]
+egr lint --dir .
+egr preflight --dir . --repo ElegantGeek/egr
+egr schema
+egr render --dir . --facts facts.json --write
+egr bundle --dir . --version 0.1.0 --prefix egr --project-name egr --out versions/0.1.0 --changelog egr-CHANGELOG-v0.1.0.md --artifact path/to/artifact.tar.gz
+egr check --dir . --repo ElegantGeek/egr --branch main
+egr cloud verify-root | sync-docs | upload-version | cleanup-legacy | status
+egr github inspect | setup | push | audit | release
 ```
 
-## 实现要点
+发布集资产命名：`egr-Artifact-v0.1.0-linux_x86_64.tar.gz`、`egr-Source-v0.1.0.tar.gz`、`egr-CHANGELOG-v0.1.0.md`、`egr-SHA256SUMS-v0.1.0.txt`。
 
-- `render`：从 facts JSON 生成 `README.md` 与 `RELEASE.md`（自动 `chmod 600`），保留既有项目标识与配置，禁止改标识；产物落盘后自动跑 `lint`。
-- `cloud`：WebDAV root 归属校验只看云端 `<root>/RELEASE.md` 首部「项目标识」；占用 / 不可达阻断；上传按 `RELEASE.md` → `README.md`、版本目录校验单最后并回读哈希。
-- `bundle`：源码包单一顶层目录，排除构建产物、`RELEASE.md`、`.egr-cloud.json`、`versions/` 与本次发布文件；自检 tar 内无禁止项、无凭据命中；生成并校验 `N+3` 发布集与 `SHA256SUMS`。
-- `check`：本地工作区 + Git 跟踪 / 历史 + `.gitignore` + 源码包 + GitHub 默认分支树 / Release 资产 / 远端 tarball 全量扫描；命中即退出 3。
-- `github release`：本地 CHECK 必过，已发布 tag/Release 拒绝覆盖，资产回读校验 SHA-256，发布后再次远端审计。
+## 版本与发布
+- 当前版本：0.1.0
+- 产物 / 下载：GitHub Releases：https://github.com/ElegantGeek/egr/releases
