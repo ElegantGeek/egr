@@ -4,3 +4,4 @@
 *.log
 RELEASE.md
 .egr-cloud.json
+/versions/

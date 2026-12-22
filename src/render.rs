@@ -297,6 +297,19 @@ fn render_release(
     let other_workflow = format!(
         "8. （有其他目的地）按 §{other_number} 上传回读。\n"
     );
+    let cloud_table_status = if configured {
+        "必选，本项目专属"
+    } else {
+        "未配置，仅本地未同步云端"
+    };
+    let cloud_root_rule = if configured {
+        format!(
+            "`{}/` 本项目独占（非空，禁 WebDAV 根）；读写前仅核对 `root/RELEASE.md` 首部「项目标识」= 本项目标识，缺 / 不等即他项目占用，除该字段外不读不改并另建专属 root（空目录才可上传 `RELEASE.md` 占位）。由 `egr cloud verify-root --dir . --json` 程序校验。",
+            cfg.root
+        )
+    } else {
+        "未配置 WebDAV：仅本地，不创建云端目录；补齐 `webdav` 配置后再启用云端同步。".to_string()
+    };
 
     format!(
         r#"# {name} 发布规则（RELEASE.md）
@@ -314,7 +327,7 @@ fn render_release(
 | 产物 / 源码仓库 | {artifact_kind}（{targets}） / {repo_display} |
 | 版本文件 / 构建校验 | `{version_file}`（`{version_field}` / `{build_number_field}`） / `{build_cmd}` |
 | 私有云根（本项目专属） | {root_display} |
-| 发布目的地 | 私有云 WebDAV（必选，本项目专属）；GitHub（{github_status_text}，gh CLI） |
+| 发布目的地 | 私有云 WebDAV（{cloud_table_status}）；GitHub（{github_status_text}，gh CLI） |
 | tag / 前缀 / 签名 | `v{version}` / `{prefix}` / `{signing}`（签名只在本地） |
 
 ## 1. 效力与覆盖
@@ -345,7 +358,7 @@ fn render_release(
 ```text
 {root_cloud_tree}
 ```
-`{root_cloud_tree_top}` 本项目独占（非空，禁 WebDAV 根）；读写前仅核对 `root/RELEASE.md` 首部「项目标识」= 本项目标识，缺 / 不等即他项目占用，除该字段外不读不改并另建专属 root（空目录才可上传 `RELEASE.md` 占位）。由 `egr cloud verify-root --dir . --json` 程序校验。
+{cloud_root_rule}
 每版 `versions/{version}/` = N 产物 + 源码包 + CHANGELOG + SHA256SUMS = N+3（N=0 删产物行）：
 | 文件 | 命名 |
 |---|---|
@@ -384,7 +397,7 @@ fn render_release(
 - 校验单 / 源码包按 §7，回读必过；任一步失败即停，说明失败点 / 已完成 / 影响范围。
 - 包名 / 签名证书定下不改；变更须用户确认并说明卸载重装。
 - `root/` 非空、通过 `root/RELEASE.md` 首部项目标识归属校验且仅属本项目；被占 / 不明另建，除该字段外不读不改他人文件。
-- 只产出 `README.md`、`RELEASE.md`；RELEASE 含配置与口令，只存本地（`chmod 600`）+ 私有云，绝不公开；`CHECK` 全过，命中即停。
+- 文档只写 `README.md`、`RELEASE.md`；发版产物只通过 `egr bundle` 生成 `versions/<v>/` 发布集；RELEASE 含配置与口令，只存本地（`chmod 600`）+ 私有云，绝不公开；`CHECK` 全过，命中即停。
 
 ## 10. 历史坑
 | 版本 | 坑 | 现状 |
