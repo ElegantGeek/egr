@@ -1,6 +1,5 @@
-use crate::doc::{
-    extract_json_blocks, parse_header_project, parse_webdav_config_from_doc, validate_webdav_config,
-};
+use crate::doc::{extract_json_blocks, parse_header_project};
+use crate::secret;
 use crate::util::AppResult;
 use serde_json::{json, Value};
 use std::fs;
@@ -49,7 +48,6 @@ fn chinese_or_placeholder(inner: &str) -> bool {
         "url",
         "user",
         "password",
-        "webdav",
         "keystore",
         "alias",
         "command",
@@ -168,9 +166,15 @@ pub fn lint_dir(dir: &Path) -> AppResult<(Value, i32)> {
                 format!("存在未替换占位符: {ph}"),
             ));
         }
+        for hit in secret::scan_bytes(text.as_bytes()) {
+            errors.push(issue(
+                "secret_in_readme",
+                "README.md",
+                format!("README 命中敏感规则（{hit}）"),
+            ));
+        }
     }
 
-    let mut cfg = None;
     if let Some(text) = &release {
         if text.trim().is_empty() {
             errors.push(issue("empty_file", "RELEASE.md", "RELEASE.md 为空"));
@@ -187,8 +191,8 @@ pub fn lint_dir(dir: &Path) -> AppResult<(Value, i32)> {
                 "标识与签名",
                 "版本与构建号",
                 "构建与门禁",
-                "云端目录与发布集",
-                "发布目的地",
+                "发布集与产物命名",
+                "GitHub 发布",
                 "源码包与校验单",
                 "发版流程",
                 "发布红线",
@@ -212,11 +216,11 @@ pub fn lint_dir(dir: &Path) -> AppResult<(Value, i32)> {
             ));
         }
         let blocks = extract_json_blocks(text);
-        if blocks.len() != 1 {
+        if !blocks.is_empty() {
             errors.push(issue(
-                "json_block_count",
+                "embedded_config",
                 "RELEASE.md",
-                format!("内嵌 WebDAV JSON 块应只有 1 个，实际 {} 个", blocks.len()),
+                "RELEASE.md 不应内嵌配置/凭据 JSON 块",
             ));
         }
         for ph in find_placeholders(text) {
@@ -225,23 +229,6 @@ pub fn lint_dir(dir: &Path) -> AppResult<(Value, i32)> {
                 "RELEASE.md",
                 format!("存在未替换占位符: {ph}"),
             ));
-        }
-        match parse_webdav_config_from_doc(text) {
-            Ok(parsed) => {
-                let cfg_errors = validate_webdav_config(&parsed, header_project.as_deref());
-                if parsed.is_unconfigured() {
-                    warnings.push(issue(
-                        "cloud_unconfigured",
-                        "RELEASE.md",
-                        "未配置 WebDAV：当前仅本地，未同步云端",
-                    ));
-                }
-                for e in cfg_errors {
-                    errors.push(issue("webdav_config", "RELEASE.md", e));
-                }
-                cfg = Some(parsed);
-            }
-            Err(e) => errors.push(issue("webdav_config", "RELEASE.md", e)),
         }
         #[cfg(unix)]
         {
@@ -253,20 +240,6 @@ pub fn lint_dir(dir: &Path) -> AppResult<(Value, i32)> {
                         "release_perm",
                         "RELEASE.md",
                         format!("RELEASE.md 权限为 {:o}，应为 600", mode),
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some(readme_text) = &readme {
-        if let Some(cfg) = &cfg {
-            for (label, value) in cfg.secret_values() {
-                if value.len() >= 3 && readme_text.contains(&value) {
-                    errors.push(issue(
-                        "secret_in_readme",
-                        "README.md",
-                        format!("README 出现 RELEASE 配置值（{label}）"),
                     ));
                 }
             }
@@ -312,4 +285,88 @@ pub fn lint_dir(dir: &Path) -> AppResult<(Value, i32)> {
         }),
         if ok { 0 } else { 3 },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const README: &str = "# demo
+> 一句话定位
+## 功能
+- 功能一
+## 技术栈
+- Rust
+## 构建与运行
+```bash
+cargo build
+```
+## 使用
+真实用法
+## 版本与发布
+- 当前版本：0.2.0
+";
+
+    const RELEASE_HEAD: &str = "# demo 发布规则（RELEASE.md）
+
+> 发布规范：GitHub。`ONLY`。
+
+项目标识：EG-demo
+
+最后更新：2026-12-27　适用版本：0.2.0
+
+## 0. 速查
+## 1. 效力与覆盖
+## 2. 标识与签名（红线）
+## 3. 版本与构建号
+## 4. 构建与门禁
+## 5. 发布集与产物命名
+## 6. GitHub 发布
+## 7. 源码包与校验单
+## 8. 发版流程（每次照做）
+## 9. 发布红线
+## 10. 历史坑
+";
+
+    fn codes(v: &Value) -> Vec<String> {
+        v["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["code"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn clean_unconfigured_lints() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("README.md"), README).unwrap();
+        fs::write(tmp.path().join("RELEASE.md"), RELEASE_HEAD).unwrap();
+        let (v, code) = lint_dir(tmp.path()).unwrap();
+        assert_eq!(code, 0, "{v}");
+        assert!(codes(&v).is_empty(), "{v}");
+    }
+
+    #[test]
+    fn embedded_json_block_error() {
+        let tmp = TempDir::new().unwrap();
+        let release = format!("{RELEASE_HEAD}\n```json\n{{\"name\":\"x\"}}\n```\n");
+        fs::write(tmp.path().join("README.md"), README).unwrap();
+        fs::write(tmp.path().join("RELEASE.md"), release).unwrap();
+        let (v, code) = lint_dir(tmp.path()).unwrap();
+        assert_eq!(code, 3);
+        assert!(codes(&v).contains(&"embedded_config".to_string()), "{v}");
+    }
+
+    #[test]
+    fn placeholder_detected() {
+        let tmp = TempDir::new().unwrap();
+        let readme = README.replace("真实用法", "见 <owner> 说明");
+        fs::write(tmp.path().join("README.md"), readme).unwrap();
+        fs::write(tmp.path().join("RELEASE.md"), RELEASE_HEAD).unwrap();
+        let (v, code) = lint_dir(tmp.path()).unwrap();
+        assert_eq!(code, 3);
+        assert!(codes(&v).contains(&"placeholder".to_string()), "{v}");
+    }
 }

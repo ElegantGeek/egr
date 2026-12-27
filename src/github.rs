@@ -1,13 +1,10 @@
-use crate::doc::{
-    contains_bytes, extract_github_repo_from_text, load_local_config, needles_from_config,
-    read_release_file, sha256_file, SecretNeedle,
-};
+use crate::doc::{extract_github_repo_from_text, read_release_file, sha256_file};
 use crate::preflight::parse_github_slug;
+use crate::secret;
 use crate::util::{AppError, AppResult};
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tar::Archive;
@@ -348,19 +345,8 @@ fn forbidden_basename(path: &str) -> bool {
     name == "RELEASE.md" || name == ".egr-cloud.json"
 }
 
-fn scan_needles_in_bytes(data: &[u8], needles: &[SecretNeedle]) -> Vec<String> {
-    let mut hits = Vec::new();
-    for n in needles {
-        if contains_bytes(data, &n.bytes) && !hits.contains(&n.label) {
-            hits.push(n.label.clone());
-        }
-    }
-    hits
-}
-
 fn scan_tar_bytes(
     tar_gz: &[u8],
-    needles: &[SecretNeedle],
     scope: &str,
     findings: &mut Vec<Value>,
 ) -> Result<usize, String> {
@@ -384,35 +370,15 @@ fn scan_tar_bytes(
                 "detail": "远端内容出现禁止文件"
             }));
         }
-        if entry.header().entry_type().is_file() && !needles.is_empty() {
-            let mut buf = [0u8; 128 * 1024];
-            let mut carry: Vec<u8> = Vec::new();
-            let max_len = needles.iter().map(|n| n.bytes.len()).max().unwrap_or(1);
-            loop {
-                let n = entry
-                    .read(&mut buf)
-                    .map_err(|e| format!("tar 内容读取失败: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                let mut chunk = carry.clone();
-                chunk.extend_from_slice(&buf[..n]);
-                for h in scan_needles_in_bytes(&chunk, needles) {
-                    findings.push(json!({
-                        "scope": scope,
-                        "code": "secret_in_remote",
-                        "path": path,
-                        "detail": format!("远端内容命中配置值（{h}）")
-                    }));
-                    if h == "password" {
-                        // 继续其他字段检查，但同一文件不重复刷屏
-                    }
-                }
-                if max_len > 1 && chunk.len() >= max_len - 1 {
-                    carry = chunk[chunk.len() - (max_len - 1)..].to_vec();
-                } else {
-                    carry = chunk;
-                }
+        if entry.header().entry_type().is_file() {
+            let hits = secret::scan_reader(&mut entry).map_err(|e| format!("tar 内容读取失败: {e}"))?;
+            for h in hits {
+                findings.push(json!({
+                    "scope": scope,
+                    "code": "secret_in_remote",
+                    "path": path,
+                    "detail": format!("远端内容命中敏感规则（{h}）")
+                }));
             }
         }
     }
@@ -420,8 +386,7 @@ fn scan_tar_bytes(
 }
 
 pub fn audit_remote(dir: &Path, repo: &str, branch: &str) -> (Value, i32) {
-    let cfg = load_local_config(dir).ok().flatten().map(|(_, c)| c);
-    let needles = cfg.as_ref().map(needles_from_config).unwrap_or_default();
+    let _ = dir;
     let mut findings: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -482,12 +447,12 @@ pub fn audit_remote(dir: &Path, repo: &str, branch: &str) -> (Value, i32) {
                             }
                         }
                         if let Some(body) = rel.get("body").and_then(|x| x.as_str()) {
-                            for hit in scan_needles_in_bytes(body.as_bytes(), &needles) {
+                            for hit in secret::scan_bytes(body.as_bytes()) {
                                 findings.push(json!({
                                     "scope": "release_notes",
                                     "code": "secret_in_remote",
                                     "path": tag,
-                                    "detail": format!("Release notes 命中配置值（{hit}）")
+                                    "detail": format!("Release notes 命中敏感规则（{hit}）")
                                 }));
                             }
                         }
@@ -506,7 +471,7 @@ pub fn audit_remote(dir: &Path, repo: &str, branch: &str) -> (Value, i32) {
     // 3) 下载默认分支 tarball，扫描全部内容
     match run_cmd("gh", &["api", &format!("repos/{repo}/tarball/{branch}")], None) {
         Ok((true, stdout, _)) if !stdout.is_empty() => {
-            match scan_tar_bytes(&stdout, &needles, "remote_tarball", &mut findings) {
+            match scan_tar_bytes(&stdout, "remote_tarball", &mut findings) {
                 Ok(_) => {}
                 Err(e) => errors.push(e),
             }

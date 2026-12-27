@@ -1,6 +1,6 @@
 use crate::doc::{
-    extract_github_repo_from_text, load_local_config, parse_header_project, read_release_file,
-    sha256_bytes, validate_webdav_config, write_normal_file, write_private_file, WebDavConfig,
+    extract_github_repo_from_text, parse_header_project, read_release_file, sha256_bytes,
+    write_normal_file, write_private_file,
 };
 use crate::lint;
 use crate::util::{AppError, AppResult};
@@ -10,15 +10,7 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize, Default)]
-pub struct WebDavFacts {
-    pub url: String,
-    pub user: String,
-    pub password: String,
-    pub root: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Facts {
     pub name: Option<String>,
     pub tagline: Option<String>,
@@ -43,10 +35,7 @@ pub struct Facts {
     pub build_number_field: Option<String>,
     pub signing: Option<String>,
     pub extra_gates: Vec<String>,
-    pub cloud_share_url: Option<String>,
-    pub webdav: Option<WebDavFacts>,
     pub last_updated: Option<String>,
-    pub other_destination: Option<String>,
 }
 
 fn now_date_utc() -> String {
@@ -188,9 +177,6 @@ fn render_readme(
         _ => "见项目产物说明".to_string(),
     };
     out.push_str(&format!("- 产物 / 下载：{download}\n"));
-    if let Some(share) = non_empty_opt(&facts.cloud_share_url) {
-        out.push_str(&format!("- 123 云盘分享：{share}\n"));
-    }
     out
 }
 
@@ -200,7 +186,6 @@ fn render_release(
     version: &str,
     last_updated: &str,
     facts: &Facts,
-    cfg: &WebDavConfig,
     repo_url: Option<&str>,
     prefix: &str,
 ) -> String {
@@ -220,17 +205,7 @@ fn render_release(
         .unwrap_or_else(|| "签名信息仅保存在本地（待补充指纹）".to_string());
     let build_cmd = non_empty_opt(&facts.build).unwrap_or_else(|| "（项目构建命令）".to_string());
     let test_cmd = non_empty_opt(&facts.test).unwrap_or_else(|| "（项目测试 / 校验命令）".to_string());
-    let configured = !cfg.is_unconfigured();
-    let root_text = if configured {
-        format!("{}　私有云根：{}/", identifier, cfg.root)
-    } else {
-        format!("{identifier}　私有云根：未配置")
-    };
-    let root_display = if configured {
-        format!("`{}/`", cfg.root)
-    } else {
-        "未配置".to_string()
-    };
+
     let repo_display = repo_url
         .map(|u| format!("[{u}]({u})"))
         .unwrap_or_else(|| "未启用".to_string());
@@ -246,14 +221,7 @@ fn render_release(
                 Some(format!("{owner}/{repo}"))
             }
         });
-    let config_json = format!(
-        "{{\n  \"project\": {},\n  \"url\": {},\n  \"user\": {},\n  \"password\": {},\n  \"root\": {}\n}}",
-        serde_json::to_string(&identifier).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&cfg.url).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&cfg.user).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&cfg.password).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&cfg.root).unwrap_or_else(|_| "\"\"".into())
-    );
+
     let mut extra_gates = String::new();
     for (i, gate) in facts.extra_gates.iter().enumerate() {
         extra_gates.push_str(&format!("{}. {}\n", 5 + i, gate.trim()));
@@ -263,18 +231,11 @@ fn render_release(
     } else {
         extra_gates
     };
-    let other_dest = non_empty_opt(&facts.other_destination)
-        .unwrap_or_else(|| "暂无；如启用其他商店 / 镜像，在此补充 tag 与资产清单。".to_string());
     let github_status_text = if repo_slug.is_some() { "启用" } else { "未启用" };
-    let cloud_heading_status = if configured {
-        "必选，仅本项目"
-    } else {
-        "未配置，仅本地未同步云端"
-    };
 
     let github_section = if let (Some(url), Some(slug)) = (repo_url, repo_slug.as_deref()) {
         format!(
-            r#"### 6.2 GitHub（已启用，走 `egr github` / `gh`）
+            r#"### 6.1 GitHub（已启用，走 `egr github` / `gh`）
 - 仓库 {url}（public，main）；全名 `{slug}`，owner 取用户已确认的当前 `gh` 登录账号。
 - 预检：`egr github inspect --dir . --json`；创建 / 接远端：`egr github setup --dir . --repo {slug} --apply --json`（先确认账号与仓库；已存在且归属本项目才对接）。
 - 推送前本地 `egr check --dir . --repo {slug} --json` 必过；推送：`egr github push --dir . --repo {slug} --apply --json`；远端审计：`egr github audit --dir . --repo {slug} --json`。
@@ -284,39 +245,24 @@ fn render_release(
 "#
         )
     } else {
-        String::new()
+        "未启用 GitHub：仅本地，不发 Release。".to_string()
     };
-    let other_number = if repo_slug.is_some() { "6.3" } else { "6.2" };
-    let github_workflow = if let Some(slug) = repo_slug.as_deref() {
-        format!(
-            "7. （有 GitHub）`egr check --dir . --repo {slug} --json` → `egr github push --dir . --repo {slug} --apply --json` → `egr github release ... --apply --json` → 远端 `egr github audit --dir . --repo {slug} --json`，命中即停并报告。\n"
-        )
-    } else {
-        "7. （未启用 GitHub）跳过。\n".to_string()
-    };
-    let other_workflow = format!(
-        "8. （有其他目的地）按 §{other_number} 上传回读。\n"
-    );
-    let cloud_table_status = if configured {
-        "必选，本项目专属"
-    } else {
-        "未配置，仅本地未同步云端"
-    };
-    let cloud_root_rule = if configured {
-        format!(
-            "`{}/` 本项目独占（非空，禁 WebDAV 根）；读写前仅核对 `root/RELEASE.md` 首部「项目标识」= 本项目标识，缺 / 不等即他项目占用，除该字段外不读不改并另建专属 root（空目录才可上传 `RELEASE.md` 占位）。由 `egr cloud verify-root --dir . --json` 程序校验。",
-            cfg.root
-        )
-    } else {
-        "未配置 WebDAV：仅本地，不创建云端目录；补齐 `webdav` 配置后再启用云端同步。".to_string()
+
+    let github_workflow = match repo_slug.as_deref() {
+        Some(slug) => format!(
+            "5. （有 GitHub）`egr check --dir . --repo {slug} --json` → `egr github push --dir . --repo {slug} --apply --json` → `egr github release ... --apply --json` → 远端 `egr github audit --dir . --repo {slug} --json`，命中即停并报告。\n"
+        ),
+        None => {
+            "5. （未启用 GitHub）跳过，仅本地留存发布集。\n".to_string()
+        }
     };
 
     format!(
         r#"# {name} 发布规则（RELEASE.md）
 
-> 发布规范：私有云（含内嵌 WebDAV 配置）+ GitHub。`ONLY`。
+> 发布规范：GitHub。`ONLY`。
 
-项目标识：{root_text}
+项目标识：{identifier}
 
 最后更新：{last_updated}　适用版本：{version}
 
@@ -326,8 +272,7 @@ fn render_release(
 | 项目名 / 包名 | {name} / {package} |
 | 产物 / 源码仓库 | {artifact_kind}（{targets}） / {repo_display} |
 | 版本文件 / 构建校验 | `{version_file}`（`{version_field}` / `{build_number_field}`） / `{build_cmd}` |
-| 私有云根（本项目专属） | {root_display} |
-| 发布目的地 | 私有云 WebDAV（{cloud_table_status}）；GitHub（{github_status_text}，gh CLI） |
+| 发布目的地 | GitHub Releases（{github_status_text}，gh CLI） |
 | tag / 前缀 / 签名 | `v{version}` / `{prefix}` / `{signing}`（签名只在本地） |
 
 ## 1. 效力与覆盖
@@ -354,11 +299,7 @@ fn render_release(
 3. 产物只含正式代码（无调试 / 预览 / 测试资源）。
 4. 体积与上版同量级（±30% 在 CHANGELOG 说明）。
 {gates}
-## 5. 云端目录与发布集
-```text
-{root_cloud_tree}
-```
-{cloud_root_rule}
+## 5. 发布集与产物命名
 每版 `versions/{version}/` = N 产物 + 源码包 + CHANGELOG + SHA256SUMS = N+3（N=0 删产物行）：
 | 文件 | 命名 |
 |---|---|
@@ -367,56 +308,34 @@ fn render_release(
 | 本版说明 | `{prefix}-CHANGELOG-v{version}.md` |
 | 校验单 | `{prefix}-SHA256SUMS-v{version}.txt` |
 
-## 6. 发布目的地
-### 6.1 私有云 WebDAV（{cloud_heading_status}）
-本地 `RELEASE.md` 内嵌配置（`chmod 600`，`.gitignore` 排除；明文允许，绝不公开）：
-```json
-{config_json}
-```
-- `{root_cloud_tree_top}` 非空且仅属本项目（禁 WebDAV 根或他项目目录）；上传前仅核对 `root/RELEASE.md` 首部「项目标识」= 项目标识，由 `egr cloud verify-root` 执行。
-- 同步两份文档：`egr cloud sync-docs --dir . --json`；上传版本目录：`egr cloud upload-version --dir . --version {version} --from versions/{version} --json`（校验单最后上传，回读哈希并核对文件数）。
-{github_section}### {other_number} 其他目的地（可选，不用整段删）
-{other_dest}
+## 6. GitHub 发布
+{github_section}
 
 ## 7. 源码包与校验单
-- 源码包：`tar.gz`，单一根 `{name}/`，保留可执行权限与空目录；排除 `build/ .gradle/ .kotlin/ target/ node_modules/ __pycache__/ .git/ .idea/ .DS_Store dist/ versions/ *.apk *.aab *.ipa *.zip *.tar.gz keystore.properties local.properties keys/ *.jks *.keystore creds*.json .curlrc-* *.log *.iml` 及 `RELEASE.md`、`.egr-cloud.json`、本次产物与 changelog；自检：tar 清单无禁用项 → 内容搜 `C` 的 `password` / `url` / `user` 与密钥命中 0 → 顶层目录正确。由 `egr bundle` / `egr check` 执行。
-- 校验单：两列 `SHA-256  文件名`（两个空格、小写），覆盖同目录除自身外全部发布文件，无路径 / 注释 / 自身；最后生成上传；回读下载到临时目录核对。由 `egr` 执行。
+- 源码包：`tar.gz`，单一根 `{name}/`，保留可执行权限与空目录；排除 `build/ .gradle/ .kotlin/ target/ node_modules/ __pycache__/ .git/ .idea/ .DS_Store dist/ versions/ *.apk *.aab *.ipa *.zip *.tar.gz keystore.properties local.properties keys/ *.jks *.keystore creds*.json .curlrc-* *.log *.iml` 及 `RELEASE.md`、`.egr-cloud.json`、本次产物与 changelog；自检：tar 清单无禁用项 → 内容通用敏感扫描（私钥块、访问令牌、密钥赋值、本机用户绝对路径命中 0）→ 顶层目录正确。由 `egr bundle` / `egr check` 执行。
+- 校验单：两列 `SHA-256  文件名`（两个空格、小写），覆盖同目录除自身外全部发布文件，无路径 / 注释 / 自身；最后生成；回读下载到临时目录核对。由 `egr` 执行。
 
 ## 8. 发版流程（每次照做）
 1. 对齐版本：读 `versions/` 与版本字段，定新版本与构建号（撞号顺延）。
 2. 构建并过 §4 门禁。
 3. 写 `{prefix}-CHANGELOG-v{version}.md`（改动、大小、SHA-256、测试、风险 / 未验证）。
 4. 打包：`egr bundle --dir . --version {version} --prefix {prefix} --project-name "{name}" --out versions/{version} --changelog 本版说明路径 --artifact 产物路径... --json` → 源码包自检、生成校验单并核对 N+3。
-5. 上传：`egr cloud upload-version --dir . --version {version} --from versions/{version} --json` → 回读逐文件比对 → 恰好 N+3 件。
-6. 更新 `README.md`：本地合并 → `egr cloud sync-docs --dir . --json`；有 GitHub 先过本地 `CHECK` 再推 → 读回；旧条目保留。
-{github_workflow}{other_workflow}9. 汇报纯文字：版本、文件名、大小、SHA-256、云端位置与链接、误传检测、校验结果、未验证项。
+{github_workflow}6. 更新 `README.md`：本地合并；有 GitHub 先过本地 `CHECK` 再推 → 读回；旧条目保留。
+7. 汇报纯文字：版本、文件名、大小、SHA-256、GitHub Release 位置、误传检测、校验结果、未验证项。
 
 ## 9. 发布红线
 - 已发布版本目录不删不改；同版重传只覆盖同名文件。
 - `SEC`
 - 校验单 / 源码包按 §7，回读必过；任一步失败即停，说明失败点 / 已完成 / 影响范围。
 - 包名 / 签名证书定下不改；变更须用户确认并说明卸载重装。
-- `root/` 非空、通过 `root/RELEASE.md` 首部项目标识归属校验且仅属本项目；被占 / 不明另建，除该字段外不读不改他人文件。
-- 文档只写 `README.md`、`RELEASE.md`；发版产物只通过 `egr bundle` 生成 `versions/<v>/` 发布集；RELEASE 含配置与口令，只存本地（`chmod 600`）+ 私有云，绝不公开；`CHECK` 全过，命中即停。
+- RELEASE.md 仅本地留存（`chmod 600`），不进 Git、不进公开位置、不进源码包与 Release 资产、不进公开 README；公开分享面只有 GitHub README 与 Release。
+- 文档只写 `README.md`、`RELEASE.md`；发版产物只通过 `egr bundle` 生成 `versions/<v>/` 发布集；`CHECK` 全过，命中即停。
 
 ## 10. 历史坑
 | 版本 | 坑 | 现状 |
 |---|---|---|
 | — | 暂无 | — |
 "#,
-        root_cloud_tree = if configured {
-            format!(
-                "{0}/\n├── README.md\n├── RELEASE.md        # 本规则 + 私有云配置（明文允许，仅本地 + 私有云）\n└── versions/\n    └── {1}/    # 保留，不删不改",
-                cfg.root, version
-            )
-        } else {
-            "未配置（仅本地；不创建云端目录）".to_string()
-        },
-        root_cloud_tree_top = if configured {
-            format!("{}/", cfg.root)
-        } else {
-            "私有云根".to_string()
-        },
     )
 }
 
@@ -449,7 +368,6 @@ pub fn cmd_render(dir: &Path, facts_path: &Path, write_flag: bool) -> AppResult<
 
     let existing_doc = read_release_file(dir)?;
     let existing_identifier = existing_doc.as_deref().and_then(parse_header_project);
-    let existing_cfg: Option<WebDavConfig> = load_local_config(dir)?.map(|(_, cfg)| cfg);
     let existing_repo_url = existing_doc
         .as_deref()
         .and_then(extract_github_repo_from_text);
@@ -470,44 +388,9 @@ pub fn cmd_render(dir: &Path, facts_path: &Path, write_flag: bool) -> AppResult<
     let identifier_pending = resolved_identifier.is_none() && !write_flag;
     let identifier = match resolved_identifier {
         Some(id) => id,
-        None if write_flag => {
-            format!("EG-{}-{}", sanitize_slug(&name), random_suffix())
-        }
+        None if write_flag => format!("EG-{}-{}", sanitize_slug(&name), random_suffix()),
         None => format!("EG-{}-PENDING0", sanitize_slug(&name)),
     };
-
-    let cfg = if let Some(wd) = &facts.webdav {
-        WebDavConfig {
-            project: identifier.clone(),
-            url: wd.url.trim().to_string(),
-            user: wd.user.trim().to_string(),
-            password: wd.password.clone(),
-            root: wd.root.trim().to_string(),
-        }
-    } else if let Some(old) = &existing_cfg {
-        let mut c = old.clone();
-        c.project = identifier.clone();
-        c
-    } else {
-        WebDavConfig::unconfigured(&identifier)
-    };
-    let cfg_errors = validate_webdav_config(&cfg, Some(&identifier));
-    if !cfg_errors.is_empty() {
-        return Err(AppError::blocked(format!(
-            "WebDAV 配置非法: {}",
-            cfg_errors.join("; ")
-        )));
-    }
-    if let Some(existing) = &existing_cfg {
-        if existing.is_unconfigured() != cfg.is_unconfigured()
-            && !existing.is_unconfigured()
-            && cfg.is_unconfigured()
-        {
-            return Err(AppError::blocked(
-                "已有 WebDAV 配置，禁止在未显式提供 webdav 字段时清空".to_string(),
-            ));
-        }
-    }
 
     let prefix = non_empty_opt(&facts.artifact_prefix).unwrap_or_else(|| sanitize_slug(&name));
     if prefix.contains('/') || prefix.contains('\\') || prefix.trim().is_empty() {
@@ -515,30 +398,20 @@ pub fn cmd_render(dir: &Path, facts_path: &Path, write_flag: bool) -> AppResult<
     }
     let last_updated = non_empty_opt(&facts.last_updated).unwrap_or_else(now_date_utc);
 
-    let readme = render_readme(
-        &name,
-        &tagline,
-        &version,
-        &facts,
-        repo_url.as_deref(),
-    );
+    let readme = render_readme(&name, &tagline, &version, &facts, repo_url.as_deref());
     let release = render_release(
         &name,
         &identifier,
         &version,
         &last_updated,
         &facts,
-        &cfg,
         repo_url.as_deref(),
         &prefix,
     );
 
     let readme_path = dir.join("README.md");
     let release_path = dir.join("RELEASE.md");
-    let mut warnings = Vec::new();
-    if cfg.is_unconfigured() {
-        warnings.push("未配置 WebDAV：当前仅本地，未同步云端");
-    }
+    let warnings: Vec<String> = Vec::new();
     if !write_flag {
         return Ok((
             json!({
@@ -614,9 +487,6 @@ pub fn schema() -> Value {
         "build_number_field": "构建号字段",
         "signing": "keystore / alias / 证书 SHA-256 指纹（仅本地说明）",
         "extra_gates": ["项目特有门禁（可选）"],
-        "cloud_share_url": "123 云盘分享链接（仅用户提供时填）",
-        "webdav": {"url": "https://...", "user": "账号", "password": "密码", "root": "专属非空 root"},
-        "last_updated": "YYYY-MM-DD；省略用今天",
-        "other_destination": "其他目的地说明（可选）"
+        "last_updated": "YYYY-MM-DD；省略用今天"
     })
 }

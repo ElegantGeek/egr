@@ -1,12 +1,9 @@
-use crate::doc::{
-    contains_bytes, load_local_config, needles_from_config, SecretNeedle,
-};
 use crate::github;
+use crate::secret;
 use crate::util::AppResult;
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tar::Archive;
@@ -15,6 +12,19 @@ use walkdir::WalkDir;
 fn is_forbidden_name(name: &str) -> bool {
     name == "RELEASE.md" || name == ".egr-cloud.json"
 }
+
+const EXCLUDED_DIRS: [&str; 10] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".gradle",
+    ".kotlin",
+    "build",
+    "dist",
+    "versions",
+    "__pycache__",
+    ".idea",
+];
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let out = Command::new("git")
@@ -25,41 +35,8 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     Some((out.status.success(), out.stdout, out.stderr))
 }
 
-fn scan_stream(
-    mut reader: impl Read,
-    needles: &[SecretNeedle],
-) -> AppResult<Vec<String>> {
-    if needles.is_empty() {
-        return Ok(Vec::new());
-    }
-    let max_len = needles.iter().map(|n| n.bytes.len()).max().unwrap_or(1);
-    let mut hits: Vec<String> = Vec::new();
-    let mut carry: Vec<u8> = Vec::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let mut chunk = carry.clone();
-        chunk.extend_from_slice(&buf[..n]);
-        for needle in needles {
-            if !hits.contains(&needle.label) && contains_bytes(&chunk, &needle.bytes) {
-                hits.push(needle.label.clone());
-            }
-        }
-        if max_len > 1 && chunk.len() >= max_len - 1 {
-            carry = chunk[chunk.len() - (max_len - 1)..].to_vec();
-        } else {
-            carry = chunk;
-        }
-    }
-    Ok(hits)
-}
-
 fn scan_source_tar(
     path: &Path,
-    needles: &[SecretNeedle],
     findings: &mut Vec<Value>,
     errors: &mut Vec<String>,
 ) {
@@ -111,15 +88,15 @@ fn scan_source_tar(
                 "detail": "源码包内出现禁止文件"
             }));
         }
-        if entry.header().entry_type().is_file() && !needles.is_empty() {
-            match scan_stream(&mut entry, needles) {
+        if entry.header().entry_type().is_file() {
+            match secret::scan_reader(&mut entry) {
                 Ok(hits) => {
                     for h in hits {
                         findings.push(json!({
                             "scope": "local_source_tar",
                             "code": "secret_in_source_tar",
                             "path": rel,
-                            "detail": format!("源码包内容命中配置值（{h}）")
+                            "detail": format!("源码包内容命中敏感规则（{h}）")
                         }));
                     }
                 }
@@ -140,16 +117,6 @@ fn scan_source_tar(
 pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
     let mut findings: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-    let mut cfg = None;
-    match load_local_config(dir) {
-        Ok(Some((_, c))) => cfg = Some(c),
-        Ok(None) => {}
-        Err(e) => errors.push(e.message),
-    }
-    let needles = cfg
-        .as_ref()
-        .map(needles_from_config)
-        .unwrap_or_default();
     let root_release = dir.join("RELEASE.md");
     let root_release_abs = root_release.canonicalize().ok();
 
@@ -161,8 +128,7 @@ pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            // 历史目录仍要扫描；只跳过 .git 内部，git 层面单查
-            !(e.file_type().is_dir() && name == ".git")
+            !(e.file_type().is_dir() && EXCLUDED_DIRS.contains(&name.as_ref()))
         });
     for entry in walker.filter_map(Result::ok) {
         if entry.depth() == 0 {
@@ -171,7 +137,7 @@ pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
         let path = entry.path();
         if entry.file_type().is_dir() {
             let name = entry.file_name().to_string_lossy();
-            if name == "RELEASE.md" || name == ".egr-cloud.json" {
+            if is_forbidden_name(&name) {
                 findings.push(json!({
                     "scope": "local_worktree",
                     "code": "forbidden_path",
@@ -196,23 +162,21 @@ pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
             }));
         }
         if is_root_release {
-            // RELEASE.md 自身允许携带配置，排除
+            // RELEASE.md 自身允许本地留存，排除敏感扫描
             continue;
         }
-        if !needles.is_empty() {
-            match crate::doc::search_file_for_secrets(path, &needles) {
-                Ok(hits) => {
-                    for h in hits {
-                        findings.push(json!({
-                            "scope": "local_worktree",
-                            "code": "secret_in_worktree",
-                            "path": path.display().to_string(),
-                            "detail": format!("工作区内容命中配置值（{h}）")
-                        }));
-                    }
+        match secret::scan_file(path) {
+            Ok(hits) => {
+                for h in hits {
+                    findings.push(json!({
+                        "scope": "local_worktree",
+                        "code": "secret_in_worktree",
+                        "path": path.display().to_string(),
+                        "detail": format!("工作区内容命中敏感规则（{h}）")
+                    }));
                 }
-                Err(e) => errors.push(format!("读取失败 {}: {e}", path.display())),
             }
+            Err(e) => errors.push(format!("读取失败 {}: {e}", path.display())),
         }
     }
 
@@ -266,7 +230,7 @@ pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
         }
     }
 
-    // 源码包扫描
+    // 源码包扫描（versions/ 内的 Source tar.gz 单独扫描）
     let versions_dir = dir.join("versions");
     if versions_dir.is_dir() {
         for entry in WalkDir::new(&versions_dir)
@@ -276,7 +240,7 @@ pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
             if entry.file_type().is_file() {
                 let name = entry.file_name().to_string_lossy();
                 if name.ends_with(".tar.gz") && name.contains("-Source-v") {
-                    scan_source_tar(entry.path(), &needles, &mut findings, &mut errors);
+                    scan_source_tar(entry.path(), &mut findings, &mut errors);
                 }
             }
         }
@@ -305,7 +269,8 @@ pub fn local_check(dir: &Path) -> AppResult<(bool, Value)> {
             "ok": ok,
             "findings": findings,
             "errors": errors,
-            "secrets_checked": !needles.is_empty()
+            "secrets_checked": true,
+            "secret_patterns": secret::pattern_labels()
         }),
     ))
 }
@@ -319,14 +284,12 @@ pub fn cmd_check(
     let (local_ok, mut local_json) = local_check(dir)?;
     let mut extra_findings: Vec<Value> = Vec::new();
     let mut extra_errors: Vec<String> = Vec::new();
-    let cfg = load_local_config(dir).ok().flatten().map(|(_, c)| c);
-    let needles = cfg.as_ref().map(needles_from_config).unwrap_or_default();
     for tar in extra_source_tars {
         if !tar.is_file() {
             extra_errors.push(format!("源码包不存在: {}", tar.display()));
             continue;
         }
-        scan_source_tar(tar, &needles, &mut extra_findings, &mut extra_errors);
+        scan_source_tar(tar, &mut extra_findings, &mut extra_errors);
     }
     if let Some(obj) = local_json.as_object_mut() {
         if let Some(arr) = obj.get_mut("findings").and_then(|v| v.as_array_mut()) {
@@ -386,4 +349,58 @@ pub fn cmd_check(
         }),
         if ok { 0 } else { 3 },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn codes(v: &Value) -> Vec<String> {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["code"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn clean_dir_passes() {
+        let tmp = TempDir::new().unwrap();
+        let (ok, v) = local_check(tmp.path()).unwrap();
+        assert!(ok, "{v}");
+        assert!(v["secrets_checked"].as_bool().unwrap());
+        assert_eq!(v["secret_patterns"].as_array().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn secret_hit_fails() {
+        let tmp = TempDir::new().unwrap();
+        let fake = format!("{}{}{}", "password", "=", "supersecret12345");
+        fs::write(tmp.path().join("config.txt"), fake).unwrap();
+        let (ok, v) = local_check(tmp.path()).unwrap();
+        assert!(!ok);
+        assert!(codes(&v).contains(&"secret_in_worktree".to_string()), "{v}");
+    }
+
+    #[test]
+    fn forbidden_cloud_json_fails() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(".egr-cloud.json"), "{}").unwrap();
+        let (ok, v) = local_check(tmp.path()).unwrap();
+        assert!(!ok);
+        assert!(codes(&v).contains(&"forbidden_path".to_string()), "{v}");
+    }
+
+    #[test]
+    fn forbidden_release_in_subdir_fails() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        fs::write(tmp.path().join("sub/RELEASE.md"), "x").unwrap();
+        let (ok, v) = local_check(tmp.path()).unwrap();
+        assert!(!ok);
+        assert!(codes(&v).contains(&"forbidden_path".to_string()), "{v}");
+    }
 }

@@ -1,8 +1,4 @@
-use crate::cloud::{legacy_config_from_file, verify_root, RootState};
-use crate::doc::{
-    extract_github_repo_from_text, load_local_config, parse_header_project, read_release_file,
-    validate_webdav_config, WebDavConfig,
-};
+use crate::doc::{extract_github_repo_from_text, parse_header_project, read_release_file};
 use crate::util::{AppError, AppResult};
 use serde_json::{json, Value};
 use std::fs;
@@ -233,13 +229,7 @@ pub fn preflight(dir: &Path, repo_arg: Option<&str>) -> AppResult<(Value, i32)> 
     }
     let readme = fs::read_to_string(dir.join("README.md")).ok();
     let release_doc = read_release_file(dir)?;
-    let existing_cfg: Option<WebDavConfig> = load_local_config(dir).ok().flatten().map(|(_, c)| c);
-    let legacy_exists = dir.join(".egr-cloud.json").exists();
-    let legacy_cfg = if legacy_exists {
-        legacy_config_from_file(dir)
-    } else {
-        None
-    };
+    let forbidden_cloud_json = dir.join(".egr-cloud.json").exists();
     let header_project = release_doc.as_deref().and_then(parse_header_project);
 
     let git_repo = dir.join(".git").exists()
@@ -254,30 +244,6 @@ pub fn preflight(dir: &Path, repo_arg: Option<&str>) -> AppResult<(Value, i32)> 
         .map(|s| s.to_string())
         .or(remote_slug)
         .or(doc_slug);
-
-    let (cfg_source, cfg_opt): (&str, Option<WebDavConfig>) = if let Some(c) = existing_cfg {
-        ("RELEASE.md", Some(c))
-    } else if let Some(c) = legacy_cfg {
-        let mut c = c;
-        if c.project == "legacy" || c.project.is_empty() {
-            c.project = header_project.clone().unwrap_or_default();
-        }
-        (".egr-cloud.json", Some(c))
-    } else {
-        ("none", None)
-    };
-    let cloud_state = match &cfg_opt {
-        None => RootState::Unconfigured,
-        Some(cfg) if cfg.is_unconfigured() => RootState::Unconfigured,
-        Some(cfg) => {
-            let errs = validate_webdav_config(cfg, header_project.as_deref());
-            if !errs.is_empty() {
-                RootState::Invalid(errs.join("; "))
-            } else {
-                verify_root(cfg)
-            }
-        }
-    };
 
     let gh_user_res = gh_auth_user();
     let gh_user = gh_user_res.as_ref().ok().cloned();
@@ -321,18 +287,8 @@ pub fn preflight(dir: &Path, repo_arg: Option<&str>) -> AppResult<(Value, i32)> 
 
     let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
     let mut pending: Vec<String> = Vec::new();
-    match &cloud_state {
-        RootState::Unconfigured => pending.push("缺 WebDAV 配置：确认是否添加并补齐".to_string()),
-        RootState::Invalid(e) | RootState::Unreachable(e) => {
-            pending.push(format!("私有云预检异常（{}）：确认改为仅本地还是修正后重试", e));
-        }
-        RootState::Occupied(e) => {
-            pending.push(format!("私有云 root 被占用（{}）：确认另建专属 root", e));
-        }
-        _ => {}
-    }
-    if legacy_exists {
-        pending.push("发现旧 .egr-cloud.json：确认是否迁移并清理本地与云端旧配置".to_string());
+    if forbidden_cloud_json {
+        pending.push("发现禁止公开的 .egr-cloud.json：确认删除并清理 Git 跟踪/历史".to_string());
     }
     if let Some(user) = &gh_user {
         if let Some(slug) = &repo_slug {
@@ -393,21 +349,15 @@ pub fn preflight(dir: &Path, repo_arg: Option<&str>) -> AppResult<(Value, i32)> 
                 "existing_files": {
                     "readme": dir.join("README.md").exists(),
                     "release": dir.join("RELEASE.md").exists(),
-                    "legacy_cloud_json": legacy_exists
+                    "forbidden_cloud_json": forbidden_cloud_json
                 },
                 "identifier": header_project,
                 "current_version": current_version,
                 "version_candidates": versions,
                 "gitignore": {
                     "has_release_md": gitignore.lines().any(|l| l.trim() == "RELEASE.md"),
-                    "has_legacy_cloud_json": gitignore.lines().any(|l| l.trim() == ".egr-cloud.json")
+                    "has_forbidden_cloud_json": gitignore.lines().any(|l| l.trim() == ".egr-cloud.json")
                 }
-            },
-            "cloud": {
-                "config_source": cfg_source,
-                "configured": cfg_opt.as_ref().map(|c| !c.is_unconfigured()).unwrap_or(false),
-                "state": cloud_state.to_json(),
-                "root": cfg_opt.as_ref().filter(|c| !c.is_unconfigured()).map(|c| c.root.clone())
             },
             "github": {
                 "available": gh_user.is_some(),

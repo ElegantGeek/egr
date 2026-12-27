@@ -1,6 +1,5 @@
-use crate::doc::{
-    contains_bytes, load_local_config, needles_from_config, sha256_file, SecretNeedle,
-};
+use crate::doc::sha256_file;
+use crate::secret;
 use crate::util::{AppError, AppResult};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -8,7 +7,6 @@ use flate2::Compression;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use tar::{Builder, Header};
 use walkdir::WalkDir;
@@ -60,17 +58,13 @@ fn is_forbidden_path(path: &str) -> bool {
     name == "RELEASE.md" || name == ".egr-cloud.json"
 }
 
-fn scan_tar_self(tar_path: &Path, root: &str, needles: &[SecretNeedle]) -> AppResult<Vec<String>> {
+fn scan_tar_self(tar_path: &Path, root: &str) -> AppResult<Vec<String>> {
     let file = File::open(tar_path)?;
     let decoder = GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut paths = Vec::new();
     let mut forbidden = Vec::new();
     let mut secret_hits: Vec<String> = Vec::new();
-    let mut max_len = needles.iter().map(|n| n.bytes.len()).max().unwrap_or(0);
-    if max_len == 0 {
-        max_len = 1;
-    }
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_string_lossy().to_string();
@@ -81,25 +75,10 @@ fn scan_tar_self(tar_path: &Path, root: &str, needles: &[SecretNeedle]) -> AppRe
             forbidden.push(format!("顶层目录不符: {path}"));
         }
         paths.push(path);
-        if entry.header().entry_type().is_file() && !needles.is_empty() {
-            let mut carry: Vec<u8> = Vec::new();
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                let n = entry.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                let mut chunk = carry.clone();
-                chunk.extend_from_slice(&buf[..n]);
-                for needle in needles {
-                    if !secret_hits.contains(&needle.label) && contains_bytes(&chunk, &needle.bytes) {
-                        secret_hits.push(needle.label.clone());
-                    }
-                }
-                if max_len > 1 && chunk.len() >= max_len - 1 {
-                    carry = chunk[chunk.len() - (max_len - 1)..].to_vec();
-                } else {
-                    carry = chunk;
+        if entry.header().entry_type().is_file() {
+            for hit in secret::scan_reader(&mut entry)? {
+                if !secret_hits.contains(&hit) {
+                    secret_hits.push(hit);
                 }
             }
         }
@@ -123,7 +102,6 @@ fn build_source_tar(
     out_dir: &Path,
     root_name: &str,
     tar_path: &Path,
-    needles: &[SecretNeedle],
     exclude_files: &[PathBuf],
 ) -> AppResult<usize> {
     let out_abs = out_dir.canonicalize().unwrap_or_else(|_| out_dir.to_path_buf());
@@ -206,7 +184,7 @@ fn build_source_tar(
     }
     let enc = builder.into_inner()?;
     enc.finish()?.sync_all()?;
-    let checks = scan_tar_self(tar_path, root_clean, needles)?;
+    let checks = scan_tar_self(tar_path, root_clean)?;
     if checks[0] != format!("ok:{count}") && !checks[0].starts_with("ok:") {
         return Err(AppError::blocked(format!(
             "源码包自检失败: {}",
@@ -222,8 +200,9 @@ fn build_source_tar(
     Ok(count)
 }
 
-fn parse_checksum_lines(text: &str) -> AppResult<Vec<(String, String)>> {
+pub(crate) fn parse_checksum_lines(text: &str) -> AppResult<Vec<(String, String)>> {
     let mut lines = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (idx, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             return Err(AppError::blocked(format!("校验单第 {} 行为空", idx + 1)));
@@ -239,6 +218,12 @@ fn parse_checksum_lines(text: &str) -> AppResult<Vec<(String, String)>> {
         }
         if name.is_empty() || name.contains('/') || name.contains('\\') {
             return Err(AppError::blocked(format!("校验单第 {} 行文件名非法", idx + 1)));
+        }
+        if name == "." || name == ".." {
+            return Err(AppError::blocked(format!("校验单第 {} 行文件名非法（. / ..）", idx + 1)));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(AppError::blocked(format!("校验单文件名重复: {name}")));
         }
         lines.push((hash.to_ascii_lowercase(), name.to_string()));
     }
@@ -336,8 +321,6 @@ pub fn cmd_bundle(
         fs::copy(changelog, &changelog_dest)?;
     }
 
-    let cfg = load_local_config(dir).ok().flatten().map(|(_, c)| c);
-    let needles = cfg.as_ref().map(needles_from_config).unwrap_or_default();
     let tar_path = out_dir.join(&source_name);
     // 记录前先删旧 tar，防止自身残留干扰
     if tar_path.exists() {
@@ -350,7 +333,6 @@ pub fn cmd_bundle(
         &out_dir,
         project_name,
         &tar_path,
-        &needles,
         &exclude_files,
     )?;
 

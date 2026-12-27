@@ -1,10 +1,10 @@
 mod bundle;
 mod check;
-mod cloud;
 mod doc;
 mod github;
 mod lint;
 mod preflight;
+mod secret;
 mod render;
 mod util;
 
@@ -32,7 +32,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
-    /// 只读预检：项目事实、WebDAV 配置/root、gh 账号与仓库
+    /// 只读预检：项目事实、gh 账号与仓库
     Preflight {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -51,11 +51,6 @@ enum Commands {
     },
     /// 输出 facts JSON 字段说明
     Schema,
-    /// 校验私有云 root 归属
-    Cloud {
-        #[command(subcommand)]
-        command: CloudCommands,
-    },
     /// GitHub 相关操作
     Github {
         #[command(subcommand)]
@@ -89,41 +84,6 @@ enum Commands {
         branch: Option<String>,
         #[arg(long = "source-tar")]
         source_tars: Vec<PathBuf>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum CloudCommands {
-    /// 校验 root 归属
-    VerifyRoot {
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-    },
-    /// 上传 RELEASE.md 与 README.md 并回读校验
-    SyncDocs {
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-    },
-    /// 上传版本目录并回读校验
-    UploadVersion {
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-        #[arg(long)]
-        version: String,
-        #[arg(long)]
-        from: PathBuf,
-    },
-    /// 清理旧 .egr-cloud.json（默认 dry-run，需 --apply）
-    CleanupLegacy {
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
-        #[arg(long)]
-        apply: bool,
-    },
-    /// 对比本地与云端 RELEASE.md / README.md
-    Status {
-        #[arg(long, default_value = ".")]
-        dir: PathBuf,
     },
 }
 
@@ -252,57 +212,7 @@ fn run(cli: Cli) -> AppResult<Outcome> {
             0,
             render::schema().to_string(),
         )),
-        Commands::Cloud { command } => match command {
-            CloudCommands::VerifyRoot { dir } => {
-                let dir = ensure_abs(&dir);
-                let (v, code) = cloud::verify_root_command(&dir)?;
-                let state = v
-                    .get("state")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                Ok(Outcome::new(v, code, format!("cloud root: {state}")))
-            }
-            CloudCommands::SyncDocs { dir } => {
-                let dir = ensure_abs(&dir);
-                let v = cloud::sync_docs(&dir)?;
-                Ok(Outcome::new(v, 0, "cloud docs synced"))
-            }
-            CloudCommands::UploadVersion { dir, version, from } => {
-                let dir = ensure_abs(&dir);
-                let from = ensure_abs(&from);
-                let v = cloud::upload_version(&dir, &version, &from)?;
-                Ok(Outcome::new(v, 0, format!("cloud version {version} uploaded")))
-            }
-            CloudCommands::CleanupLegacy { dir, apply } => {
-                let dir = ensure_abs(&dir);
-                let v = cloud::cleanup_legacy(&dir, apply)?;
-                let actions = v
-                    .get("actions")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                Ok(Outcome::new(
-                    v,
-                    0,
-                    format!(
-                        "legacy cleanup {}: {} action(s)",
-                        if apply { "applied" } else { "dry-run" },
-                        actions
-                    ),
-                ))
-            }
-            CloudCommands::Status { dir } => {
-                let dir = ensure_abs(&dir);
-                let (v, code) = cloud::status(&dir)?;
-                let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                Ok(Outcome::new(
-                    v,
-                    code,
-                    format!("cloud status: {}", if ok { "in sync" } else { "out of sync" }),
-                ))
-            }
-        },
+
         Commands::Github { command } => match command {
             GithubCommands::Inspect { dir, repo } => {
                 let dir = ensure_abs(&dir);
