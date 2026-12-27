@@ -1,8 +1,8 @@
 ---
 name: egr
-description: "V15.4.2 · 项目发布文档与 GitHub 发布全流程（EGR）：必须搭配 `egr` CLI（≥ 0.2.0）使用；首次使用先到 GitHub 项目 `ElegantGeek/egr` 的 README / Releases 查找、下载并安装对应 CLI，验证 `egr --version` 后再调用它检查项目、渲染 README.md 与 RELEASE.md、构建并校验发布集、发布 GitHub Release、执行误传检测，并在全部发布完成后复查 GitHub 公开位置是否泄露隐私或凭据；只对接 GitHub Release，不处理其他发布目的地；不写业务代码、不擅自定版本。触发词：EGR、RELEASE.md、发布手册、发布规范、发布文档、发版手册、发布规则、建发布文档、更新发布手册、初始化发布文档、生成 README、发版、发布 release、发 release、GitHub Release。命中任一触发词、被点名或选用本 skill，直接按流程执行；需本机可执行 `egr` CLI；不用于写普通文档或其他发布咨询。"
+description: "V15.5.0 · 项目发布文档与 GitHub 发布全流程（EGR）：必须搭配 `egr` CLI（≥ 0.2.0）使用；首次使用先到 GitHub 项目 `ElegantGeek/egr` 的 README / Releases 查找、下载并安装对应 CLI，验证 `egr --version` 后再调用它检查项目、渲染 README.md 与 RELEASE.md、构建并校验发布集、发布 GitHub Release、执行误传检测，并在全部发布完成后复查 GitHub 公开位置是否泄露隐私或凭据；只对接 GitHub Release，不处理其他发布目的地；不写业务代码、不擅自定版本。触发词：EGR、RELEASE.md、发布手册、发版手册、项目发布规则、建发布文档、更新发布手册、初始化发布文档、GitHub 发布、发布 GitHub Release、发 GitHub Release、打 tag 发版、生成发布 README。仅当请求对象是当前项目的发布动作、发布文档或 GitHub Release，且命中上述触发词、被点名或选用本 skill 时，直接按流程执行；需本机可执行 `egr` CLI；不用于普通 README/文档写作、版本咨询、GitHub Release 科普或其他发布咨询。"
 metadata:
-  version: "15.4.2"
+  version: "15.5.0"
   category: "workflow"
   tags: "release, release-md, readme, runbook, github, cli"
   owner: "ElegantGeek"
